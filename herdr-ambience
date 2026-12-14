@@ -1,0 +1,1041 @@
+#!/usr/bin/env python3
+"""herdr-ambience: themes and pixel-art backdrops for herdr.
+
+herdr plays any GIF/PNG in <config dir>/backdrops/ behind its panes (theme.backdrop)
+but never downloads anything itself. This tool brings the art and the colours:
+bundled scenes and theme presets, plus browsing pixel art online.
+
+  herdr-ambience pick                 browser with previews (the plugin popup,
+                                      prefix+shift+b in herdr)
+  herdr-ambience themes               theme presets
+  herdr-ambience theme NAME           apply one (herdr colours, and Termux's in Termux)
+  herdr-ambience bundled              backdrops that ship with the plugin
+  herdr-ambience browse [PAGE]        moewalls.com animated pixel art
+  herdr-ambience search WORDS...      moewalls pages 1-5 filtered by title
+  herdr-ambience walls [CATEGORY]     wallpaperaccess.com pixel-art categories, or
+                                      the still images in one
+  herdr-ambience get URL [options]    moewalls page, or a direct
+                                      .webm/.mp4/.gif/.png/.jpg/.webp link
+  herdr-ambience list                 backdrops already installed
+  herdr-ambience rm NAME              delete one
+  herdr-ambience use NAME             make it the active backdrop (a bundled
+                                      one is copied in first)
+
+get options:
+  --name NAME      file name (default: from the page title)
+  --width PX       width, default 320 (each cell shows 2 pixels; keep it small)
+  --fps N          GIF frame rate, default 10
+  --seconds N      clip length, default 12
+  --start N        start offset in seconds, default 0
+  --colors N       palette size, default 128
+  --use            also make it the active backdrop
+Still images (.jpg/.png/.webp) become a PNG. Stills cost nothing to show;
+animations repaint the whole screen every frame.
+
+Downloads are for personal use: most of this art is owned by its artists,
+so don't redistribute the files. Needs ffmpeg.
+"""
+
+import hashlib
+import html
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import termios
+import threading
+import time
+import tomllib
+import tty
+import urllib.error
+import urllib.parse
+import urllib.request
+
+UA = ("Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+MOE = "https://moewalls.com"
+WPA = "https://wallpaperaccess.com"
+MAX_DOWNLOAD = 80 * 1024 * 1024
+MAX_PAGE = 4 * 1024 * 1024
+MAX_GIF = 32 * 1024 * 1024  # herdr refuses larger files
+MAX_CACHE = 300 * 1024 * 1024
+MEDIA_EXT = (".webm", ".mp4", ".mov", ".gif", ".png", ".jpg", ".jpeg", ".webp")
+STILL_EXT = (".png", ".jpg", ".jpeg", ".webp")
+BUILTINS = ("off",)
+ROOT = os.path.dirname(os.path.realpath(__file__))
+BUNDLED_DIR = os.path.join(ROOT, "backdrops")
+THEMES_DIR = os.path.join(ROOT, "themes")
+
+
+# ---------------------------------------------------------------- paths
+
+
+def config_dir():
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.join(base, "herdr")
+
+
+def backdrop_dir():
+    return os.path.join(config_dir(), "backdrops")
+
+
+def cache_dir():
+    base = os.environ.get("HERDR_PLUGIN_STATE_DIR")
+    if not base:
+        base = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
+                            "herdr-ambience")
+    path = os.path.join(base, "cache")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def prune_cache():
+    """Keeps the download cache under MAX_CACHE, dropping the oldest files."""
+    root = cache_dir()
+    files = []
+    for name in os.listdir(root):
+        path = os.path.join(root, name)
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        files.append((st.st_atime, st.st_size, path))
+    total = sum(size for _, size, _ in files)
+    for _, size, path in sorted(files):
+        if total <= MAX_CACHE:
+            break
+        try:
+            os.remove(path)
+            total -= size
+        except OSError:
+            pass
+
+
+# ---------------------------------------------------------------- network
+
+
+def fetch(url, limit, referer=None):
+    if referer is None:
+        parts = urllib.parse.urlparse(url)
+        referer = f"{parts.scheme}://{parts.netloc}/"
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Referer": referer})
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        data = resp.read(limit + 1)
+    if len(data) > limit:
+        raise RuntimeError(f"{url} is larger than {limit >> 20} MiB")
+    return data
+
+
+def fetch_text(url):
+    return fetch(url, MAX_PAGE).decode("utf-8", "replace")
+
+
+def download(url, limit=MAX_DOWNLOAD, referer=None):
+    """Returns a cached local copy of url, downloading it the first time."""
+    ext = os.path.splitext(urllib.parse.urlparse(url).path)[1].lower()
+    if ext not in MEDIA_EXT:
+        ext = ""
+    path = os.path.join(cache_dir(), hashlib.sha1(url.encode()).hexdigest()[:20] + ext)
+    if os.path.exists(path):
+        os.utime(path)
+        return path
+    data = fetch(url, limit, referer)
+    part = path + ".part"
+    with open(part, "wb") as f:
+        f.write(data)
+    os.replace(part, path)
+    return path
+
+
+# ---------------------------------------------------------------- providers
+
+
+def slug(text):
+    text = re.sub(r"\s*(pixel\s*(art)?\s*)?live wallpaper.*$", "", text, flags=re.I)
+    text = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+    return text[:48] or "backdrop"
+
+
+def moewalls_page(page):
+    """One page of moewalls pixel art: ([(title, page_url, thumb_url)], last_page)."""
+    url = f"{MOE}/category/pixel-art/" + (f"page/{page}/" if page > 1 else "")
+    text = fetch_text(url)
+    items = []
+    for art in text.split("<article")[1:]:
+        link = re.search(r'title="([^"]+)" class="g1-frame" href="([^"]+)"', art)
+        if not link:
+            continue
+        thumb = re.search(r'src="([^"]+\.(?:jpe?g|png|webp))"', art)
+        items.append((html.unescape(link.group(1)), link.group(2), thumb.group(1) if thumb else None))
+    pages = [int(n) for n in re.findall(r"/category/pixel-art/page/(\d+)/", text)]
+    return items, max(pages + [page])
+
+
+def wallpaperaccess_categories():
+    text = fetch_text(f"{WPA}/search?q=pixel+art")
+    return sorted(set(re.findall(r'href="/([a-z0-9-]*pixel[a-z0-9-]*)"', text)))
+
+
+def wallpaperaccess_category(category):
+    """Images in one category: [(name, resolution, full_url)]."""
+    text = fetch_text(f"{WPA}/{category}")
+    found = re.findall(r'<div id="(\d+)"\s+data-fullimg="(/full/\d+\.\w+)"\s+data-or="(\d+x\d+)"', text)
+    return [(f"wall-{ident}", size, WPA + path) for ident, path, size in found]
+
+
+def installed():
+    try:
+        files = os.listdir(backdrop_dir())
+    except FileNotFoundError:
+        return []
+    return sorted((f for f in files if f.lower().endswith((".gif", ".png"))), key=str.lower)
+
+
+def find(name):
+    for f in installed():
+        if os.path.splitext(f)[0].lower() == name.lower():
+            return f
+    raise SystemExit(f"error: no backdrop named {name!r} (see herdr-ambience list)")
+
+
+def bundled():
+    try:
+        files = os.listdir(BUNDLED_DIR)
+    except FileNotFoundError:
+        return []
+    return sorted((f for f in files if f.lower().endswith((".gif", ".png"))), key=str.lower)
+
+
+def install_bundled(name):
+    """Copies a bundled backdrop into backdrops/ unless one by that name exists."""
+    for f in bundled():
+        if os.path.splitext(f)[0].lower() == name.lower():
+            target = os.path.join(backdrop_dir(), f)
+            if not os.path.exists(target):
+                os.makedirs(backdrop_dir(), exist_ok=True)
+                shutil.copyfile(os.path.join(BUNDLED_DIR, f), target)
+            return os.path.splitext(f)[0]
+    return None
+
+
+def themes():
+    try:
+        files = os.listdir(THEMES_DIR)
+    except FileNotFoundError:
+        return []
+    return sorted(os.path.splitext(f)[0] for f in files if f.endswith(".toml"))
+
+
+def load_theme(name):
+    path = os.path.join(THEMES_DIR, f"{name}.toml")
+    if not os.path.exists(path):
+        raise RuntimeError(f"no theme named {name!r} (see herdr-ambience themes)")
+    with open(path, "rb") as f:
+        return tomllib.load(f)
+
+
+# ---------------------------------------------------------------- install
+
+
+def resolve(url):
+    """Returns (media_url, title) for a moewalls page or a direct media link."""
+    path = urllib.parse.urlparse(url).path
+    if os.path.splitext(path)[1].lower() in MEDIA_EXT:
+        stem = os.path.splitext(os.path.basename(path))[0]
+        if "wallpaperaccess.com" in url:
+            stem = f"wall-{stem}"
+        return url, stem
+    page = fetch_text(url)
+    found = re.search(r'<source[^>]+src="([^"]+\.(?:webm|mp4)[^"]*)"', page)
+    if not found:
+        raise RuntimeError("no preview video on that page")
+    title = re.search(r'og:title" content="([^"]+)', page)
+    return urllib.parse.urljoin(url, found.group(1)), html.unescape(title.group(1)) if title else "backdrop"
+
+
+def ffmpeg(args):
+    if not shutil.which("ffmpeg"):
+        raise RuntimeError("ffmpeg is needed (pkg install ffmpeg)")
+    done = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y"] + args,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if done.returncode != 0:
+        raise RuntimeError("ffmpeg failed: " + done.stderr.decode("utf-8", "replace").strip()[-200:])
+    return done.stdout
+
+
+def convert_animation(src, out, width, fps, seconds, start, colors):
+    graph = (f"fps={fps},scale={width}:-2:flags=area,"
+             f"split[a][b];[a]palettegen=max_colors={colors}:stats_mode=diff[p];"
+             f"[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle")
+    args = ["-ss", str(start)] if start else []
+    ffmpeg(args + ["-t", str(seconds), "-i", src, "-filter_complex", graph, "-loop", "0", out])
+
+
+def convert_still(src, out, width):
+    ffmpeg(["-i", src, "-vf", f"scale={width}:-2:flags=area", "-frames:v", "1", out])
+
+
+def install(url, name=None, width=320, fps=10, seconds=12.0, start=0.0, colors=128, log=print):
+    """Downloads url, converts it into backdrops/ and returns the backdrop name."""
+    media, title = resolve(url)
+    name = slug(name or title)
+    ext = os.path.splitext(urllib.parse.urlparse(media).path)[1].lower() or ".webm"
+    still = ext in STILL_EXT
+    os.makedirs(backdrop_dir(), exist_ok=True)
+    out = os.path.join(backdrop_dir(), f"{name}.{'png' if still else 'gif'}")
+    other = os.path.join(backdrop_dir(), f"{name}.{'gif' if still else 'png'}")
+    if os.path.exists(other):
+        raise RuntimeError(f"{other} already exists; pick another name")
+    log(f"fetching {media}")
+    src = download(media, referer=url if media != url else None)
+    with tempfile.TemporaryDirectory(prefix="herdr-ambience-") as tmp:
+        part = os.path.join(tmp, os.path.basename(out))
+        if still:
+            log(f"converting to a {width}px still")
+            convert_still(src, part, width)
+        else:
+            log(f"converting to {width}px, {fps} fps, {seconds:g}s")
+            convert_animation(src, part, width, fps, seconds, start, colors)
+        size = os.path.getsize(part)
+        if size > MAX_GIF:
+            raise RuntimeError(f"result is {size >> 20} MiB; herdr takes at most 32. "
+                               "Try a smaller --width, --fps or --seconds")
+        shutil.move(part, out)
+    log(f"saved {out} ({size // 1024} KiB)")
+    return name
+
+
+# ---------------------------------------------------------------- config.toml
+#
+# Small line-based edits that keep the user's comments and layout. Only the
+# [theme] keys this tool owns and the whole [theme.custom] table are touched.
+
+
+def config_path():
+    return os.path.join(config_dir(), "config.toml")
+
+
+def read_config_lines():
+    try:
+        return open(config_path(), encoding="utf-8").read().splitlines()
+    except FileNotFoundError:
+        return []
+
+
+def write_config_lines(lines):
+    os.makedirs(config_dir(), exist_ok=True)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    with open(config_path(), "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+def table_span(lines, header):
+    """(start, end) of a table's lines, header included, or None."""
+    try:
+        start = next(i for i, l in enumerate(lines) if l.strip() == header)
+    except StopIteration:
+        return None
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].lstrip().startswith("[")),
+               len(lines))
+    while end > start + 1 and (not lines[end - 1].strip() or lines[end - 1].lstrip().startswith("#")) \
+            and end < len(lines):
+        end -= 1  # leave comments that introduce the next table with it
+    return start, end
+
+
+def set_theme_key(lines, key, value):
+    line = f"{key} = {json.dumps(value)}"
+    span = table_span(lines, "[theme]")
+    if span is None:
+        lines += ["", "[theme]", line]
+        return
+    start, end = span
+    for i in range(start + 1, end):
+        if re.match(rf"\s*{re.escape(key)}\s*=", lines[i]):
+            lines[i] = line
+            return
+    lines.insert(start + 1, line)
+
+
+def set_backdrop(name):
+    lines = read_config_lines()
+    set_theme_key(lines, "backdrop", name)
+    write_config_lines(lines)
+    return config_path()
+
+
+def apply_theme(name):
+    """Writes a preset into config.toml (and Termux's colours); returns notes."""
+    preset = load_theme(name)
+    notes = []
+    herdr = preset.get("herdr", {})
+    lines = read_config_lines()
+    if herdr.get("base"):
+        set_theme_key(lines, "name", herdr["base"])
+        set_theme_key(lines, "auto_switch", False)
+    span = table_span(lines, "[theme.custom]")
+    block = ["[theme.custom]", f"# from herdr-ambience theme {name!r}; replaced when you apply another"]
+    block += [f"{key} = {json.dumps(value)}" for key, value in herdr.get("custom", {}).items()]
+    if span is None:
+        theme = table_span(lines, "[theme]")
+        at = theme[1] if theme else len(lines)
+        lines[at:at] = [""] + block if theme else ["", "[theme]"] + [""] + block
+    else:
+        lines[span[0]:span[1]] = block
+    write_config_lines(lines)
+    notes.append(f"herdr colours set in {config_path()}")
+    termux = preset.get("termux")
+    termux_dir = os.path.expanduser("~/.termux")
+    if termux and os.path.isdir(termux_dir) and shutil.which("termux-reload-settings"):
+        with open(os.path.join(termux_dir, "colors.properties"), "w", encoding="utf-8") as f:
+            f.write(f"# herdr-ambience theme {name!r}. Delete this file + termux-reload-settings to revert.\n")
+            f.writelines(f"{key}={value}\n" for key, value in termux.items())
+        subprocess.run(["termux-reload-settings"], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        notes.append("Termux colours updated")
+    return notes
+
+
+def reload_herdr():
+    """Asks the running herdr to reread its config; False when none answers."""
+    herdr = os.environ.get("HERDR_BIN_PATH") or shutil.which("herdr")
+    if not herdr:
+        return False
+    done = subprocess.run([herdr, "server", "reload-config"], stdin=subprocess.DEVNULL,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+    return done.returncode == 0
+
+
+def use(name):
+    name = install_bundled(name) or name
+    path = set_backdrop(name)
+    return path, reload_herdr()
+
+
+# ---------------------------------------------------------------- picker
+
+
+class Entry:
+    def __init__(self, label, detail="", kind="item", thumb=None, data=None, swatch=None):
+        self.label, self.detail, self.kind, self.thumb, self.data = label, detail, kind, thumb, data
+        self.swatch = swatch
+
+
+class View:
+    """A list in the picker. load() runs on a worker thread."""
+
+    title = ""
+    previews = False
+
+    def __init__(self):
+        self.entries = None
+        self.error = None
+        self.selected = 0
+        self.offset = 0
+
+    def load(self):
+        raise NotImplementedError
+
+
+class RootView(View):
+    title = "ambience"
+
+    def load(self):
+        self.entries = [
+            Entry("themes", "colour presets", "open", data=ThemesView),
+            Entry("bundled", "scenes that ship with the plugin", "open", data=BundledView),
+            Entry("installed", "on this device", "open", data=InstalledView),
+            Entry("moewalls", "animated pixel art", "open", data=MoewallsView),
+            Entry("wallpaperaccess", "still pixel-art wallpapers by category", "open",
+                  data=CategoriesView),
+        ]
+
+
+class InstalledView(View):
+    title = "installed"
+    previews = True
+
+    def load(self):
+        entries = [Entry("off", "no backdrop", "use", data="off")]
+        for f in installed():
+            path = os.path.join(backdrop_dir(), f)
+            kind = "gif" if f.lower().endswith(".gif") else "png"
+            entries.append(Entry(os.path.splitext(f)[0], f"{kind} · {os.path.getsize(path) // 1024} KiB",
+                                 "use", thumb=path, data=os.path.splitext(f)[0]))
+        self.entries = entries
+
+
+class ThemesView(View):
+    title = "themes"
+    previews = True
+
+    def load(self):
+        entries = []
+        for name in themes():
+            preset = load_theme(name)
+            custom = preset.get("herdr", {}).get("custom", {})
+            swatch = [custom[k] for k in ("accent", "mauve", "blue", "teal", "green", "yellow",
+                                         "peach", "red", "text", "overlay1", "surface1",
+                                         "active_row_bg") if k in custom]
+            entries.append(Entry(name, f"base {preset.get('herdr', {}).get('base', '-')}", "theme",
+                                 data=name, swatch=swatch))
+        self.entries = entries
+
+
+class BundledView(View):
+    title = "bundled"
+    previews = True
+
+    def load(self):
+        self.entries = [Entry(os.path.splitext(f)[0],
+                              f"{os.path.getsize(os.path.join(BUNDLED_DIR, f)) // 1024} KiB", "use",
+                              thumb=os.path.join(BUNDLED_DIR, f), data=os.path.splitext(f)[0])
+                        for f in bundled()]
+
+
+class MoewallsView(View):
+    title = "moewalls"
+    previews = True
+
+    def __init__(self):
+        super().__init__()
+        self.page = 0
+        self.last = 1
+
+    def load(self):
+        self.page += 1
+        items, self.last = moewalls_page(self.page)
+        entries = [e for e in (self.entries or []) if e.kind != "more"]
+        entries += [Entry(slug(title), "animated", "install", thumb=thumb, data=url)
+                    for title, url, thumb in items]
+        if self.page < self.last:
+            entries.append(Entry(f"more… (page {self.page + 1} of {self.last})", "", "more"))
+        self.entries = entries
+
+
+class CategoriesView(View):
+    title = "wallpaperaccess"
+
+    def load(self):
+        self.entries = [Entry(c, "", "open", data=lambda c=c: WallsView(c))
+                        for c in wallpaperaccess_categories()]
+
+
+class WallsView(View):
+    previews = True
+
+    def __init__(self, category):
+        super().__init__()
+        self.title = category
+
+    def load(self):
+        self.entries = [Entry(name, size, "install", thumb=url, data=url)
+                        for name, size, url in wallpaperaccess_category(self.title)]
+
+
+def decode_thumb(source, width, height):
+    """Rows of (r, g, b) covering width x height pixels, from a file or URL."""
+    path = source if os.path.exists(source) else download(source, limit=25 * 1024 * 1024)
+    raw = ffmpeg(["-i", path, "-frames:v", "1", "-vf",
+                  f"scale={width}:{height}:force_original_aspect_ratio=increase:flags=area,"
+                  f"crop={width}:{height}", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+    if len(raw) < width * height * 3:
+        raise RuntimeError("could not decode the preview")
+    return [[tuple(raw[(y * width + x) * 3:(y * width + x) * 3 + 3]) for x in range(width)]
+            for y in range(height)]
+
+
+class Picker:
+    def __init__(self):
+        self.stack = []
+        self.status = ""
+        self.busy = False
+        self.thumbs = {}
+        self.wanted = None
+        self.lock = threading.Lock()
+        self.cond = threading.Condition(self.lock)
+        self.wake_r, self.wake_w = os.pipe()
+        self.size = shutil.get_terminal_size()
+        self.list_top = 0
+        self.list_rows = 0
+        self.running = True
+
+    # -- threads
+
+    def wake(self):
+        try:
+            os.write(self.wake_w, b"x")
+        except OSError:
+            pass
+
+    def spawn(self, fn):
+        def run():
+            try:
+                fn()
+            except Exception as err:  # shown in the footer, never fatal
+                with self.lock:
+                    self.status = f"error: {err}"
+            finally:
+                self.wake()
+        threading.Thread(target=run, daemon=True).start()
+
+    def push(self, view):
+        self.stack.append(view)
+
+        def load():
+            try:
+                view.load()
+            except Exception as err:
+                view.error = str(err)
+                view.entries = view.entries or []
+        self.spawn(load)
+
+    def thumb_worker(self):
+        while self.running:
+            with self.cond:
+                while self.running and (self.wanted is None or self.wanted[0] in self.thumbs):
+                    self.cond.wait()
+                if not self.running:
+                    return
+                key, asked = self.wanted
+            delay = 0.25 - (time.monotonic() - asked)
+            if delay > 0:
+                time.sleep(delay)
+                with self.lock:
+                    if self.wanted is None or self.wanted[0] != key:
+                        continue
+            try:
+                result = decode_thumb(*key)
+            except Exception as err:
+                result = f"no preview: {err}"
+            with self.lock:
+                self.thumbs[key] = result
+            self.wake()
+
+    # -- layout
+
+    def view(self):
+        return self.stack[-1]
+
+    def preview_rows(self):
+        if not self.view().previews:
+            return 0
+        rows = self.size.lines
+        return max(4, min(rows // 2, (self.size.columns - 2) * 9 // 32 + 1))
+
+    def current(self):
+        view = self.view()
+        if not view.entries:
+            return None
+        view.selected = max(0, min(view.selected, len(view.entries) - 1))
+        return view.entries[view.selected]
+
+    # -- drawing
+
+    def draw(self):
+        self.size = shutil.get_terminal_size()
+        cols, rows = self.size.columns, self.size.lines
+        out = ["\x1b[H\x1b[2J"]
+        crumbs = " › ".join(v.title for v in self.stack)
+        back = "‹ " if len(self.stack) > 1 else ""
+        out.append(f"\x1b[1;1H\x1b[1m {back}{crumbs}"[: cols + 12] + "\x1b[0m")
+        top = 2
+        prows = self.preview_rows()
+        if prows:
+            self.draw_preview(out, top, prows, cols)
+            top += prows + 1
+        view = self.view()
+        self.list_top = top
+        self.list_rows = max(1, rows - top)
+        if view.entries is None:
+            out.append(f"\x1b[{top};2H\x1b[2mloading…\x1b[0m")
+        elif view.error and not view.entries:
+            out.append(f"\x1b[{top};2H\x1b[31m{view.error[: cols - 3]}\x1b[0m")
+        else:
+            if view.selected < view.offset:
+                view.offset = view.selected
+            if view.selected >= view.offset + self.list_rows:
+                view.offset = view.selected - self.list_rows + 1
+            for row, entry in enumerate(view.entries[view.offset:view.offset + self.list_rows]):
+                index = view.offset + row
+                label = entry.label
+                width = cols - 3
+                detail = entry.detail if len(label) + len(entry.detail) + 3 <= width else ""
+                text = label + " " * max(1, width - len(label) - len(detail)) + detail
+                text = text[:width]
+                style = "\x1b[7m" if index == view.selected else ""
+                out.append(f"\x1b[{top + row};2H{style} {text}\x1b[0m")
+        with self.lock:
+            status = self.status
+        hint = status or "↑↓ move · enter choose · esc back · q quit"
+        out.append(f"\x1b[{rows};1H\x1b[2K\x1b[2m {hint[: cols - 2]}\x1b[0m")
+        sys.stdout.write("".join(out))
+        sys.stdout.flush()
+
+    def draw_preview(self, out, top, prows, cols):
+        entry = self.current()
+        width = cols - 2
+        if entry and entry.swatch:
+            self.draw_swatch(out, top, prows, width, entry.swatch)
+            return
+        if not entry or not entry.thumb:
+            label = "" if not entry else ("built-in" if entry.data in BUILTINS else "")
+            out.append(f"\x1b[{top + prows // 2};{max(2, cols // 2 - len(label) // 2)}H\x1b[2m{label}\x1b[0m")
+            return
+        key = (entry.thumb, width, prows * 2)
+        with self.cond:
+            thumb = self.thumbs.get(key)
+            if thumb is None:
+                self.wanted = (key, time.monotonic())
+                self.cond.notify()
+        if thumb is None or isinstance(thumb, str):
+            label = thumb or "loading preview…"
+            label = label[: cols - 4]
+            out.append(f"\x1b[{top + prows // 2};{max(2, cols // 2 - len(label) // 2)}H\x1b[2m{label}\x1b[0m")
+            return
+        for row in range(prows):
+            upper, lower = thumb[row * 2], thumb[row * 2 + 1]
+            cells = []
+            for x in range(width):
+                (r1, g1, b1), (r2, g2, b2) = upper[x], lower[x]
+                cells.append(f"\x1b[38;2;{r1};{g1};{b1};48;2;{r2};{g2};{b2}m▀")
+            out.append(f"\x1b[{top + row};2H" + "".join(cells) + "\x1b[0m")
+
+    def draw_swatch(self, out, top, prows, width, colors):
+        """Theme preview: one vertical stripe per colour."""
+        stripe = max(1, width // len(colors))
+        cells = []
+        for i, color in enumerate(colors):
+            r, g, b = (int(color[j:j + 2], 16) for j in (1, 3, 5))
+            span = stripe if i < len(colors) - 1 else width - stripe * (len(colors) - 1)
+            cells.append(f"\x1b[48;2;{r};{g};{b}m" + " " * max(0, span))
+        line = "".join(cells) + "\x1b[0m"
+        for row in range(prows):
+            out.append(f"\x1b[{top + row};2H{line}")
+
+    # -- actions
+
+    def move(self, delta):
+        view = self.view()
+        if view.entries:
+            view.selected = max(0, min(len(view.entries) - 1, view.selected + delta))
+
+    def back(self):
+        if len(self.stack) > 1:
+            self.stack.pop()
+            with self.lock:
+                self.status = ""
+        else:
+            self.running = False
+
+    def choose(self):
+        entry = self.current()
+        if entry is None:
+            return
+        if entry.kind == "open":
+            self.push(entry.data())
+        elif entry.kind == "more":
+            view = self.view()
+            entry.label = "loading…"
+            self.spawn(view.load)
+        elif entry.kind == "use":
+            self.apply(entry.data)
+        elif entry.kind == "theme":
+            def job():
+                notes = apply_theme(entry.data)
+                reloaded = reload_herdr()
+                with self.lock:
+                    self.status = f"✓ theme {entry.data}: " + ", ".join(notes) + \
+                        ("" if reloaded else "; reload herdr's config to see it")
+            self.spawn(job)
+        elif entry.kind == "install":
+            if self.busy:
+                return
+            self.busy = True
+
+            def job():
+                def log(message):
+                    with self.lock:
+                        self.status = message
+                    self.wake()
+                try:
+                    name = entry.label
+                    path = os.path.join(backdrop_dir(), name)
+                    if os.path.exists(path + ".gif") or os.path.exists(path + ".png"):
+                        log(f"{name} is already installed")
+                    else:
+                        install(entry.data, name=name, log=log)
+                    self.apply(name)
+                finally:
+                    self.busy = False
+            self.spawn(job)
+
+    def apply(self, name):
+        with self.lock:
+            self.status = f"switching to {name}…"
+        self.wake()
+        _, reloaded = use(name)
+        with self.lock:
+            self.status = (f"✓ now using {name}" if reloaded
+                           else f"✓ set {name}; reload herdr's config to see it")
+
+    # -- input
+
+    def handle(self, data):
+        i = 0
+        while i < len(data):
+            rest = data[i:]
+            mouse = re.match(rb"\x1b\[<(\d+);(\d+);(\d+)([Mm])", rest)
+            if mouse:
+                self.mouse(int(mouse.group(1)), int(mouse.group(2)), int(mouse.group(3)), mouse.group(4) == b"M")
+                i += mouse.end()
+                continue
+            seq = re.match(rb"\x1b\[(\d*)(~|[A-D])|\x1bO[A-D]", rest)
+            if seq:
+                key = seq.group(0)
+                if key[-1:] in (b"A",):
+                    self.move(-1)
+                elif key[-1:] == b"B":
+                    self.move(1)
+                elif key[-1:] == b"C":
+                    self.choose()
+                elif key[-1:] == b"D":
+                    self.back()
+                elif key == b"\x1b[5~":
+                    self.move(-max(1, self.list_rows - 1))
+                elif key == b"\x1b[6~":
+                    self.move(max(1, self.list_rows - 1))
+                i += seq.end()
+                continue
+            ch = rest[:1]
+            if ch == b"\x1b":
+                if len(rest) == 1:
+                    self.back()
+                i += 1
+                continue
+            if ch in (b"\r", b"\n", b"l", b" "):
+                self.choose()
+            elif ch in (b"\x7f", b"\x08", b"h"):
+                self.back()
+            elif ch == b"j":
+                self.move(1)
+            elif ch == b"k":
+                self.move(-1)
+            elif ch in (b"q", b"\x03"):
+                self.running = False
+            i += 1
+
+    def mouse(self, button, x, y, press):
+        if button in (64, 65):
+            self.move(-1 if button == 64 else 1)
+            return
+        if not press or button & 3 != 0 or button & 32:
+            return
+        if y == 1:
+            self.back()
+            return
+        view = self.view()
+        if not view.entries or y < self.list_top:
+            return
+        index = view.offset + (y - self.list_top)
+        if index >= len(view.entries):
+            return
+        if index == view.selected:
+            self.choose()
+        else:
+            view.selected = index
+
+    # -- main loop
+
+    def run(self):
+        if not sys.stdin.isatty():
+            raise SystemExit("error: pick needs a terminal")
+        fd = sys.stdin.fileno()
+        saved = termios.tcgetattr(fd)
+        signal.signal(signal.SIGWINCH, lambda *_: self.wake())
+        threading.Thread(target=self.thumb_worker, daemon=True).start()
+        self.push(RootView())
+        try:
+            tty.setraw(fd)
+            sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h")
+            while self.running:
+                self.draw()
+                ready, _, _ = select.select([fd, self.wake_r], [], [], 1.0)
+                if self.wake_r in ready:
+                    os.read(self.wake_r, 4096)
+                if fd in ready:
+                    data = os.read(fd, 4096)
+                    if data == b"\x1b":
+                        more, _, _ = select.select([fd], [], [], 0.05)
+                        if more:
+                            data += os.read(fd, 4096)
+                    if not data:
+                        break
+                    self.handle(data)
+        finally:
+            self.running = False
+            with self.cond:
+                self.cond.notify_all()
+            sys.stdout.write("\x1b[?1006l\x1b[?1000l\x1b[0m\x1b[?25h\x1b[?1049l")
+            sys.stdout.flush()
+            termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+        prune_cache()
+
+
+# ---------------------------------------------------------------- commands
+
+
+def opt(args, flag, default, kind=str):
+    if flag in args:
+        i = args.index(flag)
+        try:
+            value = kind(args[i + 1])
+        except (IndexError, ValueError):
+            raise SystemExit(f"error: {flag} needs a value")
+        del args[i:i + 2]
+        return value
+    return default
+
+
+def show(items):
+    for title, url, _thumb in items:
+        print(f"  {slug(title):<34} {url}")
+
+
+def cmd_pick(_args):
+    Picker().run()
+
+
+def cmd_open(_args):
+    """Plugin action: opens the picker popup in the running herdr."""
+    herdr = os.environ.get("HERDR_BIN_PATH") or "herdr"
+    plugin = os.environ.get("HERDR_PLUGIN_ID") or "ycinhdj.ambience"
+    os.execvp(herdr, [herdr, "plugin", "pane", "open", "--plugin", plugin, "--entrypoint", "picker"])
+
+
+def cmd_themes(_args):
+    for name in themes():
+        print(f"  {name}")
+
+
+def cmd_theme(args):
+    if len(args) != 1:
+        raise SystemExit("usage: herdr-ambience theme NAME")
+    for note in apply_theme(args[0]):
+        print(note)
+    print("applied" if reload_herdr() else "use herdr's \"reload config\" action to apply it")
+
+
+def cmd_bundled(_args):
+    for f in bundled():
+        print(f"  {os.path.splitext(f)[0]:<34} {os.path.getsize(os.path.join(BUNDLED_DIR, f)) // 1024:>6} KiB")
+
+
+def cmd_browse(args):
+    page = int(args[0]) if args else 1
+    items, last = moewalls_page(page)
+    print(f"moewalls pixel art, page {page}/{last}  (get one: herdr-ambience get URL)")
+    show(items)
+
+
+def cmd_search(args):
+    if not args:
+        raise SystemExit("usage: herdr-ambience search WORDS...")
+    words = [w.lower() for w in args]
+    hits = []
+    for page in range(1, 6):
+        items, last = moewalls_page(page)
+        hits += [i for i in items if all(w in i[0].lower() for w in words)]
+        if page >= last:
+            break
+    if not hits:
+        print("no match in the first 5 pages; try `herdr-ambience browse 6`")
+    show(hits)
+
+
+def cmd_walls(args):
+    if not args:
+        cats = wallpaperaccess_categories()
+        print("wallpaperaccess pixel-art categories  (list one: herdr-ambience walls NAME)")
+        for i in range(0, len(cats), 2):
+            print("  " + "  ".join(f"{c:<36}" for c in cats[i:i + 2]).rstrip())
+        return
+    if len(args) != 1 or not re.fullmatch(r"[a-z0-9-]+", args[0]):
+        raise SystemExit("usage: herdr-ambience walls [CATEGORY]")
+    items = wallpaperaccess_category(args[0])
+    if not items:
+        raise SystemExit(f"no images found on {WPA}/{args[0]}")
+    print(f"{len(items)} images in {args[0]}  (get one: herdr-ambience get URL)")
+    for name, size, url in items:
+        print(f"  {name:<16} {size:>10}  {url}")
+
+
+def cmd_get(args):
+    args = list(args)
+    options = dict(
+        name=opt(args, "--name", None),
+        width=opt(args, "--width", 320, int),
+        fps=opt(args, "--fps", 10, int),
+        seconds=opt(args, "--seconds", 12, float),
+        start=opt(args, "--start", 0, float),
+        colors=opt(args, "--colors", 128, int),
+    )
+    use_it = "--use" in args
+    args = [a for a in args if a != "--use"]
+    if len(args) != 1 or not re.match(r"https?://", args[0]):
+        raise SystemExit("usage: herdr-ambience get URL [--name N] [--width PX] [--fps N] "
+                         "[--seconds N] [--start N] [--colors N] [--use]")
+    name = install(args[0], **options)
+    if use_it:
+        cmd_use([name])
+    else:
+        print(f"pick it in herdr Settings > backdrop, or run: herdr-ambience use {name}")
+
+
+def cmd_list(_args):
+    for f in installed():
+        size = os.path.getsize(os.path.join(backdrop_dir(), f))
+        print(f"  {os.path.splitext(f)[0]:<34} {size // 1024:>6} KiB")
+
+
+def cmd_rm(args):
+    if len(args) != 1:
+        raise SystemExit("usage: herdr-ambience rm NAME")
+    f = find(args[0])
+    os.remove(os.path.join(backdrop_dir(), f))
+    print(f"removed {f}")
+
+
+def cmd_use(args):
+    if len(args) != 1:
+        raise SystemExit("usage: herdr-ambience use NAME")
+    name = args[0] if args[0] in BUILTINS else (install_bundled(args[0])
+                                                 or os.path.splitext(find(args[0]))[0])
+    path, reloaded = use(name)
+    print(f"backdrop set to \"{name}\" in {path}"
+          + ("" if reloaded else "; use herdr's \"reload config\" action to apply it"))
+
+
+COMMANDS = {"pick": cmd_pick, "open": cmd_open, "themes": cmd_themes, "theme": cmd_theme,
+            "bundled": cmd_bundled, "browse": cmd_browse, "search": cmd_search,
+            "walls": cmd_walls, "get": cmd_get, "list": cmd_list, "rm": cmd_rm, "use": cmd_use}
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:
+        print(__doc__.strip())
+        raise SystemExit(0 if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help") else 2)
+    try:
+        COMMANDS[sys.argv[1]](sys.argv[2:])
+    except (RuntimeError, urllib.error.URLError, OSError) as err:
+        raise SystemExit(f"error: {err}")
+
+
+if __name__ == "__main__":
+    main()

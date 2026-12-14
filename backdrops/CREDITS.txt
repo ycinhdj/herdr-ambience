@@ -1,0 +1,8 @@
+synthwave.gif      original, rendered by tools/render_synthwave.py; MIT, like this plugin (see LICENSE)
+
+Assembled from public-domain (CC0) art on OpenGameArt by tools/make_backdrops.py,
+which adds the animation (blinking signs, drones, stars, water, clouds):
+warped-city.gif    "Warped City" by ansimuz
+                   https://opengameart.org/content/warped-city
+neon-skyline.gif   "Skyline Background" by FabinhoSC
+night-skyline.gif  https://opengameart.org/content/skyline-background

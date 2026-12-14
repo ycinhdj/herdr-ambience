@@ -1,0 +1,49 @@
+# Synthwave: neon pink and cyan on deep purple.
+# Applied by herdr-ambience: [herdr] becomes [theme] name plus [theme.custom],
+# [termux] becomes ~/.termux/colors.properties when running in Termux.
+
+[herdr]
+base = "tokyo-night"
+
+[herdr.custom]
+accent = "#ff2a6d"
+# "reset" keeps panels see-through so the backdrop shows behind them.
+panel_bg = "reset"
+sidebar_bg = "reset"
+active_row_bg = "#2a0a45"
+selection_bg = "#5a1a7a"
+surface0 = "#3b1460"
+surface1 = "#4d1b78"
+surface_dim = "#1a0630"
+overlay0 = "#7a4f9e"
+overlay1 = "#a77fd0"
+text = "#f4e8ff"
+subtext0 = "#c9a8ef"
+mauve = "#d16bff"
+green = "#72f1b8"
+yellow = "#fede5d"
+red = "#fe4450"
+blue = "#05d9e8"
+teal = "#01ffc3"
+peach = "#ff8b39"
+
+[termux]
+background = "#0a0216"
+foreground = "#f4e8ff"
+cursor = "#ff2a6d"
+color0 = "#1a0630"
+color1 = "#fe4450"
+color2 = "#72f1b8"
+color3 = "#fede5d"
+color4 = "#2de2e6"
+color5 = "#ff2a6d"
+color6 = "#05d9e8"
+color7 = "#e0d0f5"
+color8 = "#4d1b78"
+color9 = "#ff6c80"
+color10 = "#9cffd6"
+color11 = "#fff27a"
+color12 = "#7af5ff"
+color13 = "#ff7edb"
+color14 = "#36f9f6"
+color15 = "#ffffff"
