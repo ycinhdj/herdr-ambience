@@ -47,8 +47,8 @@ Tall art crops least.
 ## Requirements
 
 - A herdr build with backdrop support (`[theme] backdrop`). Today that is
-  [herdr-termux](https://github.com/ycinhdj/herdr-termux) on the preview
-  channel: `herdr channel set preview && herdr update`.
+  [herdr-termux](https://github.com/ycinhdj/herdr-termux) termux-v0.9.5-2 or
+  newer, on either channel: `herdr update`.
 - Python 3.11+ and ffmpeg (`pkg install python ffmpeg` in Termux).
 
 ## Install
