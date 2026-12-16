@@ -47,8 +47,9 @@ Tall art crops least.
 ## Requirements
 
 - A herdr build with backdrop support (`[theme] backdrop`). Today that is
-  [herdr-termux](https://github.com/ycinhdj/herdr-termux) termux-v0.9.5-2 or
-  newer, on either channel: `herdr update`.
+  [herdr-termux](https://github.com/ycinhdj/herdr-termux) termux-v0.9.5-3 or
+  newer (v0.9.5-2 has backdrops without the steady cursor), on either channel:
+  `herdr update`.
 - Python 3.11+ and ffmpeg (`pkg install python ffmpeg` in Termux).
 
 ## Install
@@ -98,10 +99,12 @@ backdrop_fps = 10          # animation cap; 0 = still frame
 backdrop_detail = "high"   # 2x2 pixels per cell instead of 1x2
 ```
 
-- **Termux**: add `host_cursor = "drawn"` under herdr's `[ui]`. Termux has
-  no synchronized output and redraws partway through each animation frame, so
-  the native cursor flickers. A drawn cursor is part of the frame and stays
-  steady at any `backdrop_fps`; the cost is a block cursor that doesn't blink.
+- **Termux**: Termux has no synchronized output and redraws partway through
+  each animation frame, which would make the native cursor flicker. From
+  herdr-termux termux-v0.9.5-3, herdr draws the cursor itself while an animated
+  backdrop plays, so it stays steady at any `backdrop_fps`; the cost is a block
+  cursor that doesn't blink. On older builds, set `host_cursor = "drawn"` under
+  herdr's `[ui]` for the same effect.
 - **Panels**: set `panel_bg = "reset"` under `[theme.custom]` and the backdrop
   shows behind panels too. The `synthwave` preset already does this.
 - **Cost**: a still image costs nothing after the first frame. An animation
