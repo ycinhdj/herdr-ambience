@@ -94,13 +94,14 @@ These keys live under herdr's `[theme]`:
 [theme]
 backdrop = "synthwave"     # a name from <config dir>/backdrops/, or "off"
 backdrop_opacity = 100     # 0-100; even 100 stays muted for readability
-backdrop_fps = 4           # animation cap; 0 = still frame
+backdrop_fps = 10          # animation cap; 0 = still frame
 backdrop_detail = "high"   # 2x2 pixels per cell instead of 1x2
 ```
 
-- **Termux**: keep `backdrop_fps` low (around 4). Every animation frame
-  briefly hides the cursor while it redraws, and Termux redraws slowly enough
-  for that to show as a blinking cursor.
+- **Termux**: add `host_cursor = "drawn"` under herdr's `[ui]`. Termux has
+  no synchronized output and redraws partway through each animation frame, so
+  the native cursor flickers. A drawn cursor is part of the frame and stays
+  steady at any `backdrop_fps`; the cost is a block cursor that doesn't blink.
 - **Panels**: set `panel_bg = "reset"` under `[theme.custom]` and the backdrop
   shows behind panels too. The `synthwave` preset already does this.
 - **Cost**: a still image costs nothing after the first frame. An animation
